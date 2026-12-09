@@ -24,6 +24,20 @@ The demo shows `edge` from section 1/interface 1 at `3/8` seconds, `lab` from se
 
 `test_export.py` exercises range isolation, repair-and-renumber, time boundaries, the two-sections rejection, truncation, argument validation, failure preservation and the 24 MiB tracemalloc / 2× byte-read budgets with short-read streams.
 
+## Legacy classic-PCAP handover and annotation recycling
+
+`capture.pack_legacy(source, bundle)` hands a multi-section PCAPNG capture to an offline analyzer that only reads classic PCAP, one volume per source interface; `capture.annotate_legacy(bundle, marks, destination)` recycles the reviewer's per-volume marks back into a single annotated PCAPNG.
+
+- `pack_legacy` reads `source` from its current position to EOF (forward-only, short reads looped, the stream is never closed) and applies the `packets()` PCAPNG 1.0 checks plus the handover limits: at most 16 sections, 32 interface descriptions, 32,768 enhanced packets, 96 MiB of input and 1 MiB captured per packet. Every packet time must be exactly representable as classic PCAP's unsigned 32-bit seconds plus nanoseconds. Simple Packet Blocks and other non-enhanced blocks are skipped exactly as in `packets()`.
+- For every source interface that delivered at least one packet, `bundle` gains a volume `s<section>-i<interface>.pcap` (sections 1-based, interfaces 0-based; identically configured interfaces still get separate volumes). Volumes are little-endian nanosecond classic PCAP 2.4 and carry each delivered packet's exact time, link type, original length and payload in delivery order. A `manifest.json` (interface tables, per-volume packet counts and SHA-256 digests, and the global delivery order) completes the bundle for recycling.
+- `bundle` must not exist beforehand (`ValueError`); it is staged in a temporary directory and appears only via one atomic rename, so any failure (`CaptureError` for format/limit/timestamp problems, `OSError` propagated as-is) leaves no bundle behind.
+- `marks` is a list/tuple of `(volume_name, packet_index, annotation)` triples: 1-based per-volume indexes, annotations of 1–64 printable ASCII characters, at most 32,768 marks, each packet marked at most once (`ValueError`). The bundle is only read during recycling.
+- `annotate_legacy` first verifies the whole bundle — manifest schema, the exact volume file set, and every volume's structure, packet count and digest (`CaptureError` on damage, truncation, absence or inconsistency, taking priority over marks that point at nonexistent packets, which raise `ValueError`). On success `destination` is atomically replaced with a little-endian PCAPNG 1.0 capture whose `packets()` sequence reproduces the handover source (section, interface, exact time, original length, payload); only the marked packets carry an `opt_comment` option with the annotation bytes, and no other options or unknown blocks are emitted. A failure leaves a previous `destination` untouched and the bundle ready for another attempt.
+- Both calls stay within a process `RLIMIT_NOFILE` of 16 (volumes are appended/read one descriptor at a time) and within a 16 MiB added `tracemalloc` peak each, measured at the maximum inputs.
+
+`test_legacy.py` covers the round trip, the validation and failure matrices, determinism and the heap budgets; `legacy_scenario.py` drives the acceptance narrative standalone (`python3 -B legacy_scenario.py [root]`): mixed byte-order sections, enhanced packets interleaved across 32 interfaces totaling over 24 MiB, independent classic PCAP verification, reversed-order marks on identical time/payload packets, corrupt-and-restore of an unannotated volume, all under `RLIMIT_NOFILE=16` with both heap peaks recorded.
+
+
 ## Reopenable circular archive
 
 `capture.Archive(root)` opens a replayable, capacity-bounded warehouse of confirmed sections for continuous writing and cross-process review. An empty or missing `root` is created; an existing archive directory is reopened (the catalog is `state.json`, atomically replaced on every commit).

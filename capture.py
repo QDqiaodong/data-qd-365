@@ -3,8 +3,11 @@ from dataclasses import dataclass
 from fractions import Fraction
 import errno
 import fcntl
+import hashlib
 import json
 import os
+import re
+import shutil
 import struct
 import tempfile
 
@@ -493,6 +496,598 @@ def export_selected(source, ranges, allowed, start, stop, destination):
             pass
 
     return tuple(undeliverable)
+
+
+# ---------------------------------------------------------------------------
+# Legacy classic-PCAP handover (pack_legacy) and annotation recycling
+# (annotate_legacy)
+# ---------------------------------------------------------------------------
+
+LEGACY_MAX_SECTIONS = 16
+LEGACY_MAX_INTERFACES = 32          # total interface descriptions per handover
+LEGACY_MAX_PACKETS = 32768
+LEGACY_MAX_INPUT = 96 * 1024 * 1024
+LEGACY_MAX_CAPTURED = 1024 * 1024
+LEGACY_MAX_MARKS = 32768
+LEGACY_MAX_COMMENT = 64
+LEGACY_MANIFEST_NAME = 'manifest.json'
+LEGACY_MANIFEST_FORMAT = 'capture-legacy-bundle'
+LEGACY_MANIFEST_LIMIT = 4 * 1024 * 1024
+LEGACY_PCAP_MAGIC_NSEC = 0xA1B23C4D  # little-endian nanosecond classic PCAP
+LEGACY_PCAP_MAJOR = 2
+LEGACY_PCAP_MINOR = 4
+
+_VOLUME_NAME_RE = re.compile(r's[1-9][0-9]*-i[0-9]+\.pcap')
+_HEX_DIGITS = frozenset('0123456789abcdef')
+
+
+class _MeteredSource:
+    """Forward-only wrapper failing once more than ``limit`` bytes are read."""
+
+    def __init__(self, source, limit):
+        self._source = source
+        self._limit = limit
+        self.consumed = 0
+
+    def read(self, size=-1):
+        data = self._source.read(size)
+        if data:
+            self.consumed += len(data)
+            if self.consumed > self._limit:
+                raise CaptureError('capture exceeds the 96 MiB handover limit')
+        return data
+
+
+def _legacy_split_timestamp(timestamp):
+    """Exact ``(seconds, nanoseconds)`` classic PCAP fields for ``timestamp``.
+
+    The time must be non-negative, below 2**32 seconds and an exact whole
+    number of nanoseconds; anything else raises :class:`CaptureError`.
+    """
+    total = timestamp * 10**9
+    if total.denominator != 1:
+        raise CaptureError('packet time is not an exact number of nanoseconds')
+    ticks = total.numerator
+    if not 0 <= ticks < (1 << 32) * 10**9:
+        raise CaptureError('packet time is outside the classic PCAP range')
+    return divmod(ticks, 10**9)
+
+
+class _VolumeWriter:
+    """Append classic-PCAP records to per-interface volumes, one fd at a time.
+
+    Volumes are created lazily on the first packet of their source interface,
+    so interfaces that never deliver a packet get no file.  Every written byte
+    is hashed for the manifest; ``packets`` counts the records per volume.
+    """
+
+    def __init__(self, directory):
+        self._directory = directory
+        self._open_name = None
+        self._open_file = None
+        self.volumes = {}  # name -> {'hash': sha256, 'packets': int}
+
+    def append(self, name, header, record):
+        state = self.volumes.get(name)
+        if state is None:
+            state = self.volumes[name] = {'hash': hashlib.sha256(), 'packets': 0}
+            payload = header + record
+        else:
+            payload = record
+        if self._open_name != name:
+            self._close_current()
+            self._open_file = open(os.path.join(self._directory, name), 'ab')
+            self._open_name = name
+        self._open_file.write(payload)
+        state['hash'].update(payload)
+        state['packets'] += 1
+
+    def _close_current(self):
+        if self._open_file is not None:
+            self._open_file.close()
+            self._open_file = None
+            self._open_name = None
+
+    def close(self):
+        self._close_current()
+
+
+def _pack_legacy_blocks(stream, writer):
+    """Parse the handover with the ``packets()`` checks plus legacy limits.
+
+    ``stream`` is the metered source.  Delivered packets are appended to
+    per-interface volumes as they are validated; the manifest dictionary is
+    returned once EOF closes a healthy capture.
+    """
+    endian = None
+    remaining = None
+    interfaces = []
+    section_no = 0
+    total_interfaces = 0
+    total_packets = 0
+    order = []          # one (section - 1) * 32 + interface code per packet
+    section_tables = []  # per section: list of Interface configs
+
+    while header := read_up_to(stream, 8):
+        if len(header) != 8:
+            raise CaptureError('truncated block header')
+        opening = header[:4] == SECTION
+        prefix = b''
+        if opening:
+            if remaining not in (None, 0):
+                raise CaptureError('section ended before its declared length')
+            prefix = exact(stream, 4)
+            endian = {b'\x4d\x3c\x2b\x1a': '<', b'\x1a\x2b\x3c\x4d': '>'}.get(prefix)
+            if endian is None:
+                raise CaptureError('invalid section byte order')
+        elif endian is None:
+            raise CaptureError('expected a Section Header Block')
+        kind, size = struct.unpack(endian + 'II', header)
+        minimum = 28 if opening else 12
+        if size < minimum or size > MAX_BLOCK or size % 4:
+            raise CaptureError('invalid block size')
+        if not opening and remaining is not None:
+            if size > remaining:
+                raise CaptureError('block exceeds declared section length')
+            remaining -= size
+        chunk = prefix + exact(stream, size - 8 - len(prefix))
+        if struct.unpack_from(endian + 'I', chunk, len(chunk) - 4)[0] != size:
+            raise CaptureError('mismatched block trailer size')
+        body = chunk[:-4]
+        if opening:
+            section_no += 1
+            if section_no > LEGACY_MAX_SECTIONS:
+                raise CaptureError('section limit of 16 exceeded')
+            major, minor, length = struct.unpack_from(endian + 'HHq', body, 4)
+            if (major, minor) != (1, 0) or length < -1 or (length >= 0 and length % 4):
+                raise CaptureError('unsupported section version or length')
+            for _ in options(body[16:], endian):
+                pass
+            remaining = None if length == -1 else length
+            interfaces = []
+            section_tables.append([])
+        elif kind == 1:
+            total_interfaces += 1
+            if total_interfaces > LEGACY_MAX_INTERFACES:
+                raise CaptureError('interface description limit of 32 exceeded')
+            config = interface_description(body, endian)
+            interfaces.append(config)
+            section_tables[-1].append(config)
+        elif kind == 6:
+            total_packets += 1
+            if total_packets > LEGACY_MAX_PACKETS:
+                raise CaptureError('enhanced packet limit of 32768 exceeded')
+            packet = enhanced_packet(body, endian, section_no, interfaces)
+            captured = len(packet.data)
+            if captured > LEGACY_MAX_CAPTURED:
+                raise CaptureError('captured packet length exceeds the 1 MiB limit')
+            seconds, nanoseconds = _legacy_split_timestamp(packet.timestamp)
+            config = interfaces[packet.interface]
+            name = f's{section_no}-i{packet.interface}.pcap'
+            volume_header = struct.pack(
+                '<IHHIIII', LEGACY_PCAP_MAGIC_NSEC, LEGACY_PCAP_MAJOR,
+                LEGACY_PCAP_MINOR, 0, 0, config.snap_length, config.link_type)
+            record = struct.pack('<IIII', seconds, nanoseconds, captured,
+                                 packet.original_size) + packet.data
+            writer.append(name, volume_header, record)
+            order.append((section_no - 1) * LEGACY_MAX_INTERFACES + packet.interface)
+        # Simple Packet Blocks and every other kind keep the packets() skip.
+
+    if section_no == 0:
+        raise CaptureError('expected a Section Header Block')
+    if remaining not in (None, 0):
+        raise CaptureError('capture ended before declared section length')
+
+    sections = []
+    for s_idx, configs in enumerate(section_tables, 1):
+        entries = []
+        for i_idx, config in enumerate(configs):
+            state = writer.volumes.get(f's{s_idx}-i{i_idx}.pcap')
+            if state is None:
+                entries.append({'link_type': config.link_type,
+                                'snap_length': config.snap_length,
+                                'volume': None, 'packets': 0, 'sha256': None})
+            else:
+                entries.append({'link_type': config.link_type,
+                                'snap_length': config.snap_length,
+                                'volume': f's{s_idx}-i{i_idx}.pcap',
+                                'packets': state['packets'],
+                                'sha256': state['hash'].hexdigest()})
+        sections.append({'interfaces': entries})
+    return {'format': LEGACY_MANIFEST_FORMAT, 'version': 1,
+            'sections': sections, 'order': order}
+
+
+def pack_legacy(source, bundle):
+    """Pack a PCAPNG handover into per-interface classic PCAP volumes.
+
+    ``source`` is read from its current position to EOF (forward-only, short
+    reads looped, never closed) and validated with the :func:`packets` checks
+    plus the handover limits: at most 16 sections, 32 interface descriptions,
+    32768 enhanced packets, 96 MiB of input and 1 MiB captured per packet.
+    Packet times must be exactly representable as unsigned 32-bit seconds plus
+    nanoseconds.  Non-enhanced blocks (including Simple Packet Blocks) are
+    skipped exactly as in :func:`packets`.
+
+    For every source interface that delivered at least one packet a separate
+    volume ``s<section>-i<interface>.pcap`` (1-based sections, 0-based
+    interfaces) is created inside ``bundle`` — identically configured
+    interfaces still get their own volumes.  Volumes are little-endian
+    nanosecond classic PCAP 2.4 carrying the exact time, link type, original
+    length and payload of each delivered packet in delivery order.  A
+    ``manifest.json`` for :func:`annotate_legacy` completes the bundle.
+
+    ``bundle`` must not exist beforehand (``ValueError``).  Format, limit or
+    timestamp problems raise :class:`CaptureError`; an ``OSError`` from the
+    source or the filesystem propagates.  On any failure ``bundle`` does not
+    appear.
+    """
+    bundle_path = os.fspath(bundle)
+    if os.path.lexists(bundle_path):
+        raise ValueError('bundle path already exists')
+    parent = os.path.dirname(bundle_path) or '.'
+    staging = tempfile.mkdtemp(prefix='.capture-pack-', dir=parent)
+    try:
+        writer = _VolumeWriter(staging)
+        try:
+            manifest = _pack_legacy_blocks(_MeteredSource(source, LEGACY_MAX_INPUT),
+                                           writer)
+        finally:
+            writer.close()
+        payload = json.dumps(manifest, separators=(',', ':')).encode('utf-8')
+        with open(os.path.join(staging, LEGACY_MANIFEST_NAME), 'wb') as out:
+            out.write(payload)
+        os.replace(staging, bundle_path)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _is_uint(value, maximum):
+    return isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= maximum
+
+
+def _validate_legacy_marks(marks):
+    """Structural mark validation; every problem raises ``ValueError``.
+
+    Returns ``{volume_name: {packet_index: annotation_bytes}}``.
+    """
+    if not isinstance(marks, (list, tuple)):
+        raise ValueError('marks must be a list or tuple of (volume, index, annotation)')
+    if len(marks) > LEGACY_MAX_MARKS:
+        raise ValueError(f'at most {LEGACY_MAX_MARKS} marks are accepted')
+    annotations = {}
+    for item in marks:
+        if not isinstance(item, (list, tuple)) or len(item) != 3:
+            raise ValueError('each mark must be a (volume, index, annotation) triple')
+        name, index, comment = item
+        if not isinstance(name, str):
+            raise ValueError('mark volume names must be strings')
+        if isinstance(index, bool) or not isinstance(index, int) or index < 1:
+            raise ValueError('mark packet indexes must be positive integers')
+        if (not isinstance(comment, str)
+                or not 1 <= len(comment) <= LEGACY_MAX_COMMENT
+                or not all(' ' <= char <= '~' for char in comment)):
+            raise ValueError('annotations must be 1 to 64 printable ASCII characters')
+        per_volume = annotations.setdefault(name, {})
+        if index in per_volume:
+            raise ValueError('the same packet may be marked only once')
+        per_volume[index] = comment.encode('ascii')
+    return annotations
+
+
+def _validate_legacy_manifest(manifest):
+    """Schema-check the decoded manifest; every problem raises CaptureError.
+
+    Returns ``{'sections': [[(link_type, snap_length), ...], ...],
+    'order': [code, ...], 'volumes': {name: (section, interface, packets,
+    sha256)}}``.
+    """
+    if not isinstance(manifest, dict):
+        raise CaptureError('bundle manifest is not a JSON object')
+    if manifest.get('format') != LEGACY_MANIFEST_FORMAT:
+        raise CaptureError('bundle manifest format is not recognized')
+    if manifest.get('version') != 1:
+        raise CaptureError('unsupported bundle manifest version')
+    raw_sections = manifest.get('sections')
+    if (not isinstance(raw_sections, list)
+            or not 1 <= len(raw_sections) <= LEGACY_MAX_SECTIONS):
+        raise CaptureError('bundle manifest section table is invalid')
+
+    sections = []
+    volumes = {}
+    total_interfaces = 0
+    for s_idx, raw_section in enumerate(raw_sections, 1):
+        if not isinstance(raw_section, dict):
+            raise CaptureError('bundle manifest section is invalid')
+        raw_interfaces = raw_section.get('interfaces')
+        if not isinstance(raw_interfaces, list):
+            raise CaptureError('bundle manifest interface table is invalid')
+        total_interfaces += len(raw_interfaces)
+        if total_interfaces > LEGACY_MAX_INTERFACES:
+            raise CaptureError('bundle manifest declares too many interfaces')
+        configs = []
+        for i_idx, entry in enumerate(raw_interfaces):
+            if not isinstance(entry, dict):
+                raise CaptureError('bundle manifest interface is invalid')
+            link_type = entry.get('link_type')
+            snap_length = entry.get('snap_length')
+            if not _is_uint(link_type, 0xFFFF) or not _is_uint(snap_length, 0xFFFFFFFF):
+                raise CaptureError('bundle manifest interface parameters are invalid')
+            volume = entry.get('volume')
+            count = entry.get('packets')
+            digest = entry.get('sha256')
+            if volume is None:
+                if count != 0 or digest is not None:
+                    raise CaptureError('bundle manifest packetless interface is invalid')
+            else:
+                if volume != f's{s_idx}-i{i_idx}.pcap' or volume in volumes:
+                    raise CaptureError('bundle manifest volume name is invalid')
+                if not _is_uint(count, LEGACY_MAX_PACKETS) or count < 1:
+                    raise CaptureError('bundle manifest packet count is invalid')
+                if (not isinstance(digest, str) or len(digest) != 64
+                        or not set(digest) <= _HEX_DIGITS):
+                    raise CaptureError('bundle manifest digest is invalid')
+                volumes[volume] = (s_idx, i_idx, count, digest)
+            configs.append((link_type, snap_length))
+        sections.append(configs)
+
+    order = manifest.get('order')
+    if not isinstance(order, list) or len(order) > LEGACY_MAX_PACKETS:
+        raise CaptureError('bundle manifest packet order is invalid')
+    delivered = {}
+    previous_section = 1
+    for code in order:
+        if not _is_uint(code, LEGACY_MAX_SECTIONS * LEGACY_MAX_INTERFACES - 1):
+            raise CaptureError('bundle manifest packet order entry is invalid')
+        s_idx, i_idx = divmod(code, LEGACY_MAX_INTERFACES)
+        s_idx += 1
+        if s_idx > len(sections) or i_idx >= len(sections[s_idx - 1]):
+            raise CaptureError('bundle manifest packet order references an '
+                               'unknown interface')
+        if s_idx < previous_section:
+            raise CaptureError('bundle manifest packet order crosses sections')
+        previous_section = s_idx
+        key = (s_idx, i_idx)
+        delivered[key] = delivered.get(key, 0) + 1
+    total = 0
+    for s_idx, i_idx, count, _digest in volumes.values():
+        if delivered.get((s_idx, i_idx), 0) != count:
+            raise CaptureError('bundle manifest packet order does not match '
+                               'the volumes')
+        total += count
+    if total != len(order):
+        raise CaptureError('bundle manifest packet order does not match the volumes')
+    return {'sections': sections, 'order': order, 'volumes': volumes}
+
+
+def _read_legacy_manifest(bundle_path):
+    with open(os.path.join(bundle_path, LEGACY_MANIFEST_NAME), 'rb') as fh:
+        raw = fh.read(LEGACY_MANIFEST_LIMIT + 1)
+    if len(raw) > LEGACY_MANIFEST_LIMIT:
+        raise CaptureError('bundle manifest exceeds the size limit')
+    try:
+        manifest = json.loads(raw.decode('utf-8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise CaptureError(f'invalid bundle manifest: {exc}') from exc
+    return _validate_legacy_manifest(manifest)
+
+
+def _check_legacy_volume_set(bundle_path, volumes):
+    """The volume-shaped files in the bundle must be exactly the declared set."""
+    names = os.listdir(bundle_path)
+    found = {name for name in names if _VOLUME_NAME_RE.fullmatch(name)}
+    if found != set(volumes):
+        raise CaptureError('bundle volumes do not match the manifest')
+
+
+def _check_legacy_volume(fh, name, link_type, snap_length, count, digest):
+    """Parse one volume and verify structure, count and digest."""
+    hasher = hashlib.sha256()
+    header = read_up_to(fh, 24)
+    if len(header) != 24:
+        raise CaptureError(f'volume {name} is truncated')
+    hasher.update(header)
+    magic, major, minor, _tz, _sig, snap, network = struct.unpack('<IHHIIII', header)
+    if (magic, major, minor) != (LEGACY_PCAP_MAGIC_NSEC,
+                                 LEGACY_PCAP_MAJOR, LEGACY_PCAP_MINOR):
+        raise CaptureError(f'volume {name} is not little-endian nanosecond PCAP 2.4')
+    if network != link_type or snap != snap_length:
+        raise CaptureError(f'volume {name} does not match the manifest')
+    seen = 0
+    while True:
+        record_header = read_up_to(fh, 16)
+        if not record_header:
+            break
+        if len(record_header) != 16:
+            raise CaptureError(f'volume {name} has a truncated record')
+        hasher.update(record_header)
+        _sec, nsec, included, original = struct.unpack('<IIII', record_header)
+        if (nsec >= 10**9 or included > LEGACY_MAX_CAPTURED
+                or included > original):
+            raise CaptureError(f'volume {name} holds an invalid record')
+        data = read_up_to(fh, included)
+        if len(data) != included:
+            raise CaptureError(f'volume {name} has a truncated record')
+        hasher.update(data)
+        seen += 1
+        if seen > count:
+            raise CaptureError(f'volume {name} holds more packets than the manifest')
+    if seen != count:
+        raise CaptureError(f'volume {name} packet count does not match the manifest')
+    if hasher.hexdigest() != digest:
+        raise CaptureError(f'volume {name} digest does not match the manifest')
+
+
+def _validate_legacy_volumes(bundle_path, manifest):
+    sections = manifest['sections']
+    for name, (s_idx, i_idx, count, digest) in manifest['volumes'].items():
+        link_type, snap_length = sections[s_idx - 1][i_idx]
+        try:
+            fh = open(os.path.join(bundle_path, name), 'rb')
+        except FileNotFoundError as exc:
+            raise CaptureError(f'volume {name} is missing') from exc
+        with fh:
+            _check_legacy_volume(fh, name, link_type, snap_length, count, digest)
+
+
+def _plan_legacy_annotations(manifest, annotations):
+    """Map marks to ``{(section, interface, occurrence): bytes}``.
+
+    A mark naming an unknown volume or an index beyond the volume's packet
+    count raises ``ValueError`` (only reached after the whole bundle passed
+    validation, so bundle failures take priority).
+    """
+    plan = {}
+    for name, per_volume in annotations.items():
+        info = manifest['volumes'].get(name)
+        if info is None:
+            raise ValueError(f'mark refers to unknown volume {name!r}')
+        s_idx, i_idx, count, _digest = info
+        for index, comment in per_volume.items():
+            if index > count:
+                raise ValueError(
+                    f'mark index {index} is beyond the {count} packets of {name!r}')
+            plan[(s_idx, i_idx, index)] = comment
+    return plan
+
+
+class _LegacyVolumeReader:
+    """Sequential per-volume record reader keeping at most one fd open."""
+
+    def __init__(self, directory):
+        self._directory = directory
+        self._offsets = {}
+        self._open_name = None
+        self._open_file = None
+
+    def next_record(self, name):
+        if self._open_name != name:
+            self._close_current()
+            path = os.path.join(self._directory, name)
+            self._open_file = open(path, 'rb')
+            self._open_name = name
+            self._open_file.seek(self._offsets.get(name, 24))
+        header = read_up_to(self._open_file, 16)
+        if len(header) != 16:
+            raise CaptureError(f'volume {name} changed during recycling')
+        seconds, nanoseconds, included, original = struct.unpack('<IIII', header)
+        data = read_up_to(self._open_file, included)
+        if len(data) != included:
+            raise CaptureError(f'volume {name} changed during recycling')
+        self._offsets[name] = self._offsets.get(name, 24) + 16 + included
+        return seconds, nanoseconds, data, original
+
+    def _close_current(self):
+        if self._open_file is not None:
+            self._open_file.close()
+            self._open_file = None
+            self._open_name = None
+
+    def close(self):
+        self._close_current()
+
+
+def _legacy_interface_block(link_type, snap_length):
+    """IDB with nanosecond resolution so recycled times stay exact."""
+    opts = struct.pack('<HH', 9, 1) + b'\x09\x00\x00\x00'
+    opts += struct.pack('<HH', 0, 0)  # end of options
+    body = struct.pack('<HHI', link_type, 0, snap_length) + opts
+    size = 12 + len(body)
+    return struct.pack('<II', 1, size) + body + struct.pack('<I', size)
+
+
+def _write_legacy_packet(out, interface, seconds, nanoseconds, data, original,
+                         comment):
+    ticks = seconds * 10**9 + nanoseconds
+    captured = len(data)
+    padding = (-captured) & 3
+    opts = b''
+    if comment is not None:
+        opts = (struct.pack('<HH', 1, len(comment)) + comment
+                + b'\x00' * ((-len(comment)) & 3) + struct.pack('<HH', 0, 0))
+    block_size = 32 + captured + padding + len(opts)
+    out.write(struct.pack('<II', 6, block_size))
+    out.write(struct.pack('<IIIII', interface, (ticks >> 32) & 0xFFFFFFFF,
+                          ticks & 0xFFFFFFFF, captured, original))
+    out.write(data)
+    if padding:
+        out.write(b'\x00' * padding)
+    out.write(opts)
+    out.write(struct.pack('<I', block_size))
+
+
+def _emit_legacy_capture(bundle_path, manifest, plan, out):
+    reader = _LegacyVolumeReader(bundle_path)
+    try:
+        position = 0
+        occurrences = {}
+        order = manifest['order']
+        for s_idx, configs in enumerate(manifest['sections'], 1):
+            out.write(_output_section_header())
+            for link_type, snap_length in configs:
+                out.write(_legacy_interface_block(link_type, snap_length))
+            while position < len(order):
+                section_code, i_idx = divmod(order[position], LEGACY_MAX_INTERFACES)
+                if section_code + 1 != s_idx:
+                    break
+                key = (s_idx, i_idx)
+                occurrence = occurrences.get(key, 0) + 1
+                occurrences[key] = occurrence
+                seconds, nanoseconds, data, original = reader.next_record(
+                    f's{s_idx}-i{i_idx}.pcap')
+                _write_legacy_packet(out, i_idx, seconds, nanoseconds, data,
+                                     original, plan.get((s_idx, i_idx, occurrence)))
+                position += 1
+    finally:
+        reader.close()
+
+
+def annotate_legacy(bundle, marks, destination):
+    """Recycle a :func:`pack_legacy` bundle plus reviewer marks into PCAPNG.
+
+    ``marks`` is a list/tuple of ``(volume_name, packet_index, annotation)``
+    triples with 1-based per-volume indexes and 1–64 printable-ASCII
+    annotations; at most 32768 marks and each packet at most once
+    (``ValueError``).  The bundle is only read, never modified.
+
+    The manifest and every volume are fully verified first (structure,
+    counts, digests and cross-consistency; any damage, truncation, missing or
+    extra volume raises :class:`CaptureError` — this takes priority over
+    marks pointing at nonexistent packets, which raise ``ValueError``).
+
+    On success ``destination`` is atomically replaced with a little-endian
+    PCAPNG 1.0 capture whose :func:`packets` sequence reproduces the handover
+    source (section, interface, exact time, original length, payload); only
+    the marked packets carry an ``opt_comment`` option with the annotation
+    bytes.  A failure leaves a previous ``destination`` untouched and the
+    bundle ready for another attempt; other ``OSError`` propagates.
+    """
+    annotations = _validate_legacy_marks(marks)
+    bundle_path = os.fspath(bundle)
+    manifest = _read_legacy_manifest(bundle_path)
+    _check_legacy_volume_set(bundle_path, manifest['volumes'])
+    _validate_legacy_volumes(bundle_path, manifest)
+    plan = _plan_legacy_annotations(manifest, annotations)
+    del annotations
+
+    destination_path = os.fspath(destination)
+    parent = os.path.dirname(destination_path) or '.'
+    temporary_path = None
+    fd, temporary_path = tempfile.mkstemp(
+        prefix='.capture-legacy-', suffix='.tmp', dir=parent)
+    try:
+        with os.fdopen(fd, 'wb') as out:
+            _emit_legacy_capture(bundle_path, manifest, plan, out)
+        os.replace(temporary_path, destination_path)
+        temporary_path = None
+    except BaseException:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except OSError:
+                pass
+        raise
 
 
 # ---------------------------------------------------------------------------
