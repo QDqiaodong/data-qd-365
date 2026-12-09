@@ -1,6 +1,9 @@
 """Read interface-qualified enhanced packets from a PCAPNG stream."""
 from dataclasses import dataclass
 from fractions import Fraction
+import errno
+import fcntl
+import json
 import os
 import struct
 import tempfile
@@ -8,6 +11,13 @@ import tempfile
 SECTION = b'\x0a\x0d\x0d\x0a'
 MAX_BLOCK = 4 * 1024 * 1024
 MAX_INTERFACES = 256
+
+# Reopenable circular archive limits (see capture.Archive).
+MAX_SEGMENT_BYTES = 4 * 1024 * 1024
+MAX_ARCHIVE_BYTES = 12 * 1024 * 1024
+MAX_ARCHIVE_SEGMENTS = 64
+MAX_PIN_IDS = 64
+_RECEIVE_CHUNK = 64 * 1024
 
 
 class CaptureError(ValueError):
@@ -483,3 +493,655 @@ def export_selected(source, ranges, allowed, start, stop, destination):
             pass
 
     return tuple(undeliverable)
+
+
+# ---------------------------------------------------------------------------
+# Reopenable, capacity-bounded circular archive of confirmed PCAPNG sections
+# ---------------------------------------------------------------------------
+
+STATE_FILE = 'state.json'
+LOCK_FILE = 'archive.lock'
+SEGMENTS_DIR = 'segments'
+PINS_DIR = 'pins'
+STAGING_DIR = 'staging'
+
+_LOCK_EAGAIN = {errno.EAGAIN, errno.EWOULDBLOCK}
+
+
+def _pid_is_alive(pid):
+    """Best-effort liveness check for a holder process (Linux).
+
+    ``os.kill(pid, 0)`` returns success for a live process; ESRCH means the
+    process is gone; EPERM means it exists but belongs to another user and is
+    conservatively treated as alive (its rights must not be reclaimed).
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno not in (errno.ESRCH, errno.EINVAL)
+    return True
+
+
+class Catalog(tuple):
+    """Ordered ``(segment_number, raw_byte_count)`` pairs.
+
+    A real tuple (so indexing, iteration, ``isinstance(..., tuple)`` and
+    ``assertTupleEqual`` all work), but with equality that also accepts a plain
+    list of the same pairs, since the contract describes a sequence of tuples
+    without fixing the outer container type.
+    """
+
+    def __eq__(self, other):
+        if isinstance(other, (list, tuple)):
+            return tuple.__eq__(self, tuple(other))
+        return NotImplemented
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+
+class ArchiveFull(CaptureError):
+    """A legal new segment cannot fit because every releasable segment is pinned.
+
+    Raised only at commit time, after the candidate has been fully received and
+    validated.  No confirmed byte or segment number changes.
+    """
+
+
+def validate_single_section(stream):
+    """Validate exactly one complete PCAPNG 1.0 section on ``stream``.
+
+    Uses the same block/section/interface/option/trailer checks as
+    :func:`packets`.  EOF must delimit the single section: an empty stream,
+    a truncated block, a second Section Header Block or trailing garbage all
+    raise :class:`CaptureError`.  Every block is consumed and trailer-checked,
+    including block kinds that never deliver a packet.
+    """
+    endian = None
+    remaining = None
+    interfaces = []
+    section_count = 0
+
+    while header := read_up_to(stream, 8):
+        if len(header) != 8:
+            raise CaptureError('truncated block header')
+        opening = header[:4] == SECTION
+        prefix = b''
+        if opening:
+            section_count += 1
+            if section_count > 1:
+                raise CaptureError('more than one Section Header Block in segment')
+            if remaining not in (None, 0):
+                raise CaptureError('section ended before its declared length')
+            prefix = exact(stream, 4)
+            endian = {b'\x4d\x3c\x2b\x1a': '<', b'\x1a\x2b\x3c\x4d': '>'}.get(prefix)
+            if endian is None:
+                raise CaptureError('invalid section byte order')
+        elif endian is None:
+            raise CaptureError('expected a Section Header Block')
+
+        kind, size = struct.unpack(endian + 'II', header)
+        minimum = 28 if opening else 12
+        if size < minimum or size > MAX_BLOCK or size % 4:
+            raise CaptureError('invalid block size')
+        if not opening and remaining is not None:
+            if size > remaining:
+                raise CaptureError('block exceeds declared section length')
+            remaining -= size
+
+        chunk = prefix + exact(stream, size - 8 - len(prefix))
+        if struct.unpack_from(endian + 'I', chunk, len(chunk) - 4)[0] != size:
+            raise CaptureError('mismatched block trailer size')
+
+        body = chunk[:-4]
+        if opening:
+            major, minor, length = struct.unpack_from(endian + 'HHq', body, 4)
+            if (major, minor) != (1, 0) or length < -1 or (length >= 0 and length % 4):
+                raise CaptureError('unsupported section version or length')
+            for _ in options(body[16:], endian):
+                pass
+            remaining = None if length == -1 else length
+            interfaces.clear()
+        elif kind == 1:
+            if len(interfaces) >= MAX_INTERFACES:
+                raise CaptureError('interface limit reached')
+            interfaces.append(interface_description(body, endian))
+        elif kind == 6:
+            # Full EPB validation (lengths, snap limit, options, timestamps).
+            enhanced_packet(body, endian, 1, interfaces)
+        # All other block kinds (including unknown blocks and SPB) are kept as
+        # raw bytes; their boundaries and trailers were already checked.
+
+    if section_count == 0:
+        raise CaptureError('expected a Section Header Block')
+    if remaining not in (None, 0):
+        raise CaptureError('capture ended before declared section length')
+
+
+class PinView:
+    """Read rights for a fixed set of distinct confirmed segment numbers.
+
+    The shared ``flock`` on each segment's pin lock is held by this view's
+    process for the view's lifetime; the kernel releases it when the holding
+    process exits, even after SIGKILL.  Several views (possibly in several
+    processes) may hold the same segment; it stays protected until the last
+    holder releases.
+    """
+
+    def __init__(self, archive, ids, lock_fds, claim_paths=None):
+        self._archive = archive
+        self._ids = tuple(ids)
+        self._id_set = frozenset(ids)
+        self._lock_fds = lock_fds
+        self._claim_paths = claim_paths or {}
+        self._closed = False
+
+    @property
+    def ids(self):
+        """The pinned segment numbers in the order requested by ``pin()``."""
+        return self._ids
+
+    def open(self, segment_id):
+        """Open the segment's preserved raw bytes at offset zero.
+
+        Returns a binary file object owned by the caller (use as a context
+        manager).  A segment outside this view's rights raises ``KeyError``.
+        """
+        if self._closed:
+            raise RuntimeError('pin view is already released')
+        if segment_id not in self._id_set:
+            raise KeyError(segment_id)
+        return open(self._archive.segment_path(segment_id), 'rb')
+
+    def close(self):
+        """Release every read right held by this view (idempotent)."""
+        if self._closed:
+            return
+        self._closed = True
+        lock_fds = self._lock_fds
+        claim_paths = self._claim_paths
+        self._lock_fds = {}
+        self._claim_paths = {}
+        for claim_path in claim_paths.values():
+            self._archive._unlink_quiet(claim_path)
+        for fd in lock_fds.values():
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+        return False
+
+    def __repr__(self):
+        state = 'closed' if self._closed else 'active'
+        return f'<PinView {state} ids={self._ids!r}>'
+
+
+class Archive:
+    """A reopenable, on-disk circular archive of confirmed PCAPNG sections.
+
+    Layout (all regular files inside ``root``):
+
+    * ``state.json`` -- atomic catalog: next segment number and the confirmed
+      ``(id, size)`` entries in confirmation order;
+    * ``segments/NNNNNNNN.pcapng`` -- immutable original segment bytes;
+    * ``pins/NNNNNNNN.lock`` -- zero-byte ``flock`` targets for read rights;
+    * ``staging/.pending-*.part`` -- bytes of an in-flight ``append()``;
+    * ``archive.lock`` -- serializes catalog commit across writer processes.
+
+    The receive phase of :meth:`append` holds no catalog lock, so a writer that
+    is paused on a slow source never blocks other processes from reopening the
+    archive, reading the catalog or pinning segments.
+    """
+
+    def __init__(self, root):
+        self.root = os.path.abspath(os.fspath(root))
+        self._state_path = os.path.join(self.root, STATE_FILE)
+        self._lock_path = os.path.join(self.root, LOCK_FILE)
+        self._segments_dir = os.path.join(self.root, SEGMENTS_DIR)
+        self._pins_dir = os.path.join(self.root, PINS_DIR)
+        self._staging_dir = os.path.join(self.root, STAGING_DIR)
+
+        os.makedirs(self._segments_dir, exist_ok=True)
+        os.makedirs(self._pins_dir, exist_ok=True)
+        os.makedirs(self._staging_dir, exist_ok=True)
+
+        # Reclaim staging files left by a writer that died before committing.
+        # A live writer keeps an exclusive flock on its staging file, so its
+        # partial data is never touched (and the 17 MiB directory bound holds
+        # after an interrupted-writer reopen).
+        self._sweep_staging()
+
+        if not os.path.exists(self._state_path):
+            self._write_state_atomic({'version': 1, 'next_id': 1, 'segments': []})
+        else:
+            self._read_state()  # validate the existing catalog eagerly
+
+    # -- paths and small filesystem helpers ---------------------------------
+
+    def segment_path(self, segment_id):
+        return os.path.join(self._segments_dir, f'{int(segment_id):08d}.pcapng')
+
+    def _pin_lock_path(self, segment_id):
+        return os.path.join(self._pins_dir, f'{int(segment_id):08d}.lock')
+
+    def _holders_dir(self, segment_id):
+        return os.path.join(self._pins_dir, f'{int(segment_id):08d}.holders')
+
+    def _create_claim(self, segment_id):
+        """Atomically create one holder claim; return ``(path, fd)``."""
+        directory = self._holders_dir(segment_id)
+        os.makedirs(directory, exist_ok=True)
+        last_error = None
+        for _ in range(8):
+            path = os.path.join(
+                directory, f'{os.getpid()}-{os.urandom(8).hex()}.claim')
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError as exc:
+                last_error = exc
+                continue
+            return path, fd
+        raise OSError('could not allocate a unique pin claim file') from last_error
+
+    @staticmethod
+    def _claim_owner_pid(claim_path):
+        name = os.path.basename(claim_path)
+        try:
+            return int(name.split('-', 1)[0])
+        except (ValueError, IndexError):
+            return None
+
+    def _has_live_claim_holder(self, segment_id):
+        """True if any atomic holder claim belongs to a still-live process.
+
+        Dead holders' claims (e.g. a process killed with SIGKILL) are reaped
+        here, so rights release at process exit even on filesystems where
+        ``flock`` is not enforced across processes.
+        """
+        directory = self._holders_dir(segment_id)
+        try:
+            names = os.listdir(directory)
+        except OSError:
+            return False
+        live = False
+        for name in names:
+            claim_path = os.path.join(directory, name)
+            pid = self._claim_owner_pid(claim_path)
+            if pid is None or not _pid_is_alive(pid):
+                self._unlink_quiet(claim_path)
+                continue
+            live = True
+        return live
+
+    def _staging_owner_is_dead(self, staging_name):
+        # Name: .pending-<pid>-<random>.part
+        try:
+            body = staging_name[len('.pending-'):-len('.part')]
+            pid = int(body.split('-', 1)[0])
+        except (ValueError, IndexError):
+            return True
+        return not _pid_is_alive(pid)
+
+    def _new_staging_path(self):
+        name = f'.pending-{os.getpid()}-{os.urandom(8).hex()}.part'
+        return os.path.join(self._staging_dir, name)
+
+    @staticmethod
+    def _unlink_quiet(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _fsync_directory(path):
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        except OSError:
+            return
+        try:
+            os.fsync(fd)
+        except OSError:
+            pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def _sweep_staging(self):
+        try:
+            names = os.listdir(self._staging_dir)
+        except OSError:
+            return
+        for name in names:
+            path = os.path.join(self._staging_dir, name)
+            try:
+                fd = os.open(path, os.O_RDWR)
+            except OSError:
+                continue
+            flock_acquired = False
+            try:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    flock_acquired = True
+                except OSError as exc:
+                    if exc.errno in _LOCK_EAGAIN:
+                        continue  # a live writer still owns this pending file
+                    raise
+                # On a lock-enforcing local FS acquiring the lock proves the
+                # writer is gone.  On filesystems that ignore flock across
+                # processes, also require the recorded owner PID to be dead.
+                if flock_acquired and self._staging_owner_is_dead(name):
+                    self._unlink_quiet(path)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    # -- catalog state -------------------------------------------------------
+
+    def _read_state(self):
+        try:
+            with open(self._state_path, 'rb') as fh:
+                state = json.loads(fh.read().decode('utf-8'))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise CaptureError(f'invalid archive catalog: {exc}') from exc
+        if not isinstance(state, dict) or state.get('version') != 1:
+            raise CaptureError('invalid archive catalog version')
+        next_id = state.get('next_id')
+        entries = state.get('segments')
+        if not isinstance(next_id, int) or isinstance(next_id, bool) or next_id < 1:
+            raise CaptureError('invalid archive next segment number')
+        if not isinstance(entries, list):
+            raise CaptureError('invalid archive segment catalog')
+        previous = 0
+        normalized = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise CaptureError('invalid archive catalog entry')
+            sid, size = entry.get('id'), entry.get('size')
+            if (not isinstance(sid, int) or isinstance(sid, bool) or sid <= previous
+                    or not isinstance(size, int) or isinstance(size, bool) or size < 0):
+                raise CaptureError('invalid archive catalog entry')
+            previous = sid
+            normalized.append({'id': sid, 'size': size})
+        state['segments'] = normalized
+        return state
+
+    def _write_state_atomic(self, state):
+        payload = json.dumps(state, separators=(',', ':')).encode('utf-8')
+        tmp_path = os.path.join(
+            self.root, f'.state-{os.getpid()}-{os.urandom(8).hex()}.tmp')
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+        try:
+            with os.fdopen(fd, 'wb') as out:
+                out.write(payload)
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp_path, self._state_path)
+        except BaseException:
+            self._unlink_quiet(tmp_path)
+            raise
+
+    def catalog(self):
+        """Return the confirmed ``(segment_number, raw_byte_count)`` pairs.
+
+        Ordered by confirmation (assignment) order; evicted segments are
+        absent and numbers are never reused.
+        """
+        state = self._read_state()
+        return Catalog((entry['id'], entry['size']) for entry in state['segments'])
+
+    # -- read rights ---------------------------------------------------------
+
+    def pin(self, ids):
+        """Acquire read rights for 1–64 distinct existing segment numbers.
+
+        Returns a :class:`PinView` used as a context manager.  If any requested
+        segment does not exist, the whole call raises ``KeyError`` and no right
+        is retained.  Malformed id lists raise ``ValueError``.
+        """
+        if isinstance(ids, int):
+            requested = [ids]
+        else:
+            try:
+                requested = list(ids)
+            except TypeError as exc:
+                raise ValueError('pin ids must be a sequence of segment numbers') from exc
+
+        if not 1 <= len(requested) <= MAX_PIN_IDS:
+            raise ValueError(f'pin requires 1 to {MAX_PIN_IDS} distinct segment ids')
+
+        normalized = []
+        seen = set()
+        for sid in requested:
+            if isinstance(sid, bool) or not isinstance(sid, int):
+                raise ValueError('segment ids must be integers')
+            if sid < 1:
+                raise ValueError('segment ids must be positive')
+            if sid in seen:
+                raise ValueError('pin ids must be distinct')
+            seen.add(sid)
+            normalized.append(sid)
+
+        # Lock in ascending id order (the same order the committer probes) so
+        # lock acquisition can never form a cycle; blocking shared locks wait
+        # out the committer's brief exclusive probe.  Each right additionally
+        # gets an O_EXCL holder claim so protection survives on filesystems
+        # whose flock is not enforced across processes.
+        lock_fds = {}
+        claim_paths = {}
+        try:
+            for sid in sorted(normalized):
+                fd = os.open(self._pin_lock_path(sid), os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                lock_fds[sid] = fd
+
+                claim_path, claim_fd = self._create_claim(sid)
+                claim_paths[sid] = claim_path
+                # The fd is owned by the file object; any failure is cleaned
+                # up by the outer handler (which unlinks every registered claim).
+                with os.fdopen(claim_fd, 'w', encoding='utf-8') as claim:
+                    claim.write(json.dumps({'pid': os.getpid(), 'segment': sid}))
+                    claim.flush()
+                    os.fsync(claim.fileno())
+
+            present = {sid for sid, _size in self.catalog()}
+            missing = next((sid for sid in normalized if sid not in present), None)
+            if missing is not None:
+                raise KeyError(missing)
+            return PinView(self, normalized, lock_fds, claim_paths)
+        except BaseException:
+            for claim_path in claim_paths.values():
+                self._unlink_quiet(claim_path)
+            for fd in lock_fds.values():
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
+
+    # -- writing -------------------------------------------------------------
+
+    def append(self, source):
+        """Receive one complete PCAPNG 1.0 section from ``source`` and confirm it.
+
+        The caller's binary stream is read with short-read-safe loops until EOF
+        delimits the section; the stream is never closed.  The raw bytes
+        (original byte order and all unrecognized blocks included) are stored
+        verbatim.  Returns the new 1-based-consecutive segment number.
+
+        Validation or size failure raises :class:`CaptureError` and changes
+        nothing; an ``OSError`` from the source propagates unchanged.  If the
+        confirmed total/count would exceed the limits, the oldest unprotected
+        segments are evicted (never any segment with a live read right,
+        including rights acquired while reception was still paused); if even
+        that cannot make room, :class:`ArchiveFull` is raised without waiting
+        for readers and without consuming a segment number.
+        """
+        staging_path = self._new_staging_path()
+        staging = open(staging_path, 'wb')
+        try:
+            fcntl.flock(staging.fileno(), fcntl.LOCK_EX)
+        except BaseException:
+            staging.close()
+            self._unlink_quiet(staging_path)
+            raise
+
+        size = 0
+        try:
+            while True:
+                remaining = MAX_SEGMENT_BYTES - size
+                # At the exact cap we still issue a one-byte read so that a
+                # clean EOF is distinguished from a segment with one more byte.
+                want = min(_RECEIVE_CHUNK, max(1, remaining))
+                chunk = source.read(want)
+                if not chunk:
+                    break
+                if size + len(chunk) > MAX_SEGMENT_BYTES:
+                    raise CaptureError(
+                        f'segment exceeds the {MAX_SEGMENT_BYTES} byte limit')
+                staging.write(chunk)
+                size += len(chunk)
+            staging.flush()
+            os.fsync(staging.fileno())
+        except BaseException:
+            staging.close()
+            self._unlink_quiet(staging_path)
+            raise
+
+        # Validate the exact received bytes with the original checks.
+        try:
+            with open(staging_path, 'rb') as candidate:
+                validate_single_section(candidate)
+        except CaptureError:
+            staging.close()
+            self._unlink_quiet(staging_path)
+            raise
+
+        try:
+            new_id = self._commit(staging_path, size)
+        except BaseException:
+            staging.close()
+            self._unlink_quiet(staging_path)
+            raise
+        staging.close()
+        return new_id
+
+    def _commit(self, staging_path, size):
+        lock_fd = os.open(self._lock_path, os.O_RDWR | os.O_CREAT, 0o644)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(lock_fd)
+            raise
+
+        probe_fds = []
+        try:
+            state = self._read_state()
+            entries = state['segments']
+            new_id = int(state['next_id'])
+
+            total_bytes = sum(int(entry['size']) for entry in entries)
+            count = len(entries)
+            need_bytes = max(0, total_bytes + size - MAX_ARCHIVE_BYTES)
+            need_slots = max(0, count + 1 - MAX_ARCHIVE_SEGMENTS)
+
+            evicted = []
+            freed_bytes = 0
+            freed_slots = 0
+            for entry in entries:  # confirmation order == oldest first
+                if freed_bytes >= need_bytes and freed_slots >= need_slots:
+                    break
+                sid = int(entry['id'])
+                entry_size = int(entry['size'])
+
+                # A non-blocking exclusive probe is the exact "no live read
+                # right" test on lock-enforcing filesystems.  On filesystems
+                # where flock is ignored across processes, the atomic holder
+                # claims + PID liveness provide the same protection.  When the
+                # segment is reclaimable the probe fd stays locked until the
+                # catalog commit and unlink are done, closing the race against a
+                # pin acquired concurrently.
+                pin_fd = os.open(self._pin_lock_path(sid), os.O_RDWR | os.O_CREAT, 0o644)
+                try:
+                    fcntl.flock(pin_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError as exc:
+                    os.close(pin_fd)
+                    if exc.errno in _LOCK_EAGAIN:
+                        continue  # protected: one or more shared holders
+                    raise
+                if self._has_live_claim_holder(sid):
+                    os.close(pin_fd)
+                    continue  # protected by a live claim (flock not enforced here)
+                probe_fds.append(pin_fd)
+
+                evicted.append(sid)
+                freed_bytes += entry_size
+                freed_slots += 1
+
+            if freed_bytes < need_bytes or freed_slots < need_slots:
+                raise ArchiveFull(
+                    'archive is full and every segment that could be reclaimed '
+                    f'is protected (need {need_bytes} bytes/{need_slots} slots, '
+                    f'releasable {freed_bytes} bytes/{freed_slots} slots)')
+
+            # Install the new raw segment first; the atomic catalog replace
+            # below is the single visibility point for new callers and carries
+            # both the evictions and the new segment together.
+            segment_path = self.segment_path(new_id)
+            os.replace(staging_path, segment_path)
+
+            evicted_set = set(evicted)
+            new_entries = [entry for entry in entries if int(entry['id']) not in evicted_set]
+            new_entries.append({'id': new_id, 'size': size})
+            self._write_state_atomic({
+                'version': 1,
+                'next_id': new_id + 1,
+                'segments': new_entries,
+            })
+            self._fsync_directory(self.root)
+
+            # The catalog no longer lists these; their exclusive probe locks
+            # still block any late pin until this method returns.
+            for sid in evicted:
+                self._unlink_quiet(self.segment_path(sid))
+            self._fsync_directory(self._segments_dir)
+            return new_id
+        finally:
+            for pin_fd in probe_fds:
+                try:
+                    os.close(pin_fd)
+                except OSError:
+                    pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        return False
